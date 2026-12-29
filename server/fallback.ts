@@ -156,6 +156,20 @@ export function exhausted(
   });
 }
 
+/** Summarizes exhaustion across all quota groups actually present in `groups`. */
+function observedPoolsExhausted(
+  groups: readonly QuotaGroup[] | null,
+  now = Date.now(),
+): { anyExhausted: boolean; allExhausted: boolean } {
+  const present = (["gemini", "argon", "third-party"] as const).filter(
+    (pool) => groupForPool(groups, pool) !== null,
+  );
+  if (present.length === 0) return { anyExhausted: false, allExhausted: false };
+  const anyExhausted = present.some((pool) => exhausted(groups, pool, now));
+  const allExhausted = present.every((pool) => exhausted(groups, pool, now));
+  return { anyExhausted, allExhausted };
+}
+
 /** True when any active bucket has a reset timestamp that has already passed. */
 function hasExpiredReset(groups: readonly QuotaGroup[] | null, now = Date.now()): boolean {
   for (const group of groups ?? []) {
@@ -186,17 +200,19 @@ function poolRemainingScore(
   return Math.min(...fractions);
 }
 
-/** Earliest future reset timestamp among active non-empty buckets of `pool`, or Infinity when unknown. */
+/** Earliest future reset timestamp among active non-empty buckets of `pool`, or Infinity when unknown or exhausted. */
 function poolSoonestReset(
   groups: readonly QuotaGroup[] | null,
   pool: ModelQuotaPool | null,
   now = Date.now(),
 ): number {
   if (!pool) return Math.min(poolSoonestReset(groups, "gemini", now), poolSoonestReset(groups, "third-party", now));
+  if (exhausted(groups, pool, now)) return Infinity;
   const group = groupForPool(groups, pool);
   let soonest = Infinity;
   for (const bucket of group?.buckets ?? []) {
     if (bucket.disabled || !bucket.resetTime) continue;
+    if (bucket.remainingFraction !== null && bucket.remainingFraction <= 0.001) continue;
     const at = Date.parse(bucket.resetTime);
     if (Number.isFinite(at) && at > now && at < soonest) soonest = at;
   }
@@ -581,6 +597,23 @@ export class FallbackController {
       const pool = quotaPoolForModel(model);
       return { pools: [pool], explicitPools: [pool], isOrchestrator: false, unknownOrchestratorRole: false };
     }
+    const name = model.trim().toLowerCase().replace(/^antigravity\//, "");
+    if (/(?:^|[-_])(neon|carbon|hydrogen|flash)(?:$|[-_])/.test(name)) {
+      return {
+        pools: ["gemini", "third-party"],
+        explicitPools: ["gemini"],
+        isOrchestrator: true,
+        unknownOrchestratorRole: true,
+      };
+    }
+    if (/(?:^|[-_])argon(?:$|[-_])/.test(name)) {
+      return {
+        pools: ["argon", "third-party"],
+        explicitPools: ["argon"],
+        isOrchestrator: true,
+        unknownOrchestratorRole: true,
+      };
+    }
     return {
       pools: ["gemini", "third-party"],
       explicitPools: [],
@@ -641,7 +674,11 @@ export class FallbackController {
   ): { kind: "cooldown" | "exhausted"; reason: FailureKind } | null {
     if (!spec.pools.length) {
       const cooling = this.activeCooldown(accountId, null);
-      return cooling ? { kind: "cooldown", reason: cooling.reason } : null;
+      if (cooling) return { kind: "cooldown", reason: cooling.reason };
+      if (quota && observedPoolsExhausted(quota).allExhausted) {
+        return { kind: "exhausted", reason: "quota" };
+      }
+      return null;
     }
     if (!spec.isOrchestrator) {
       const pool = spec.pools[0]!;
@@ -690,9 +727,11 @@ export class FallbackController {
       const known = scores.filter((s) => s >= 0);
       return Math.min(...known);
     }
-    // Both roles use agy's unknown default: score only by currently non-cooling candidate pools
-    // so a cooling pool with high remaining quota cannot inflate an account's rank.
-    const usablePools = spec.pools.filter((pool) => this.activeCooldown(accountId, pool) === null);
+    // Both roles use agy's unknown default: score only by currently usable (non-cooling, non-exhausted) candidate pools
+    // so a cooling or exhausted pool with high remaining quota cannot inflate an account's rank.
+    const usablePools = spec.pools.filter(
+      (pool) => this.activeCooldown(accountId, pool) === null && !exhausted(quota, pool),
+    );
     const targetPools = usablePools.length > 0 ? usablePools : spec.pools;
     return Math.max(...targetPools.map((pool) => poolRemainingScore(quota, pool)));
   }
@@ -700,14 +739,14 @@ export class FallbackController {
   private soonestResetForSpec(accountId: string, quota: readonly QuotaGroup[] | null, spec: ResolvedPoolSpec): number {
     if (!spec.pools.length) return poolSoonestReset(quota, null);
     if (!spec.isOrchestrator) return poolSoonestReset(quota, spec.pools[0]!);
-    const targetPools =
-      spec.explicitPools.length > 0
-        ? spec.explicitPools
-        : (() => {
-            const usable = spec.pools.filter((pool) => this.activeCooldown(accountId, pool) === null);
-            return usable.length > 0 ? usable : spec.pools;
-          })();
-    return Math.min(...targetPools.map((pool) => poolSoonestReset(quota, pool)));
+    if (spec.explicitPools.length > 0) {
+      return Math.min(...spec.explicitPools.map((pool) => poolSoonestReset(quota, pool)));
+    }
+    const usable = spec.pools.filter(
+      (pool) => this.activeCooldown(accountId, pool) === null && !exhausted(quota, pool),
+    );
+    if (usable.length === 0) return Infinity;
+    return Math.min(...usable.map((pool) => poolSoonestReset(quota, pool)));
   }
 
   private displayPoolForSpec(spec: ResolvedPoolSpec): QuotaPool {
@@ -851,7 +890,7 @@ export class FallbackController {
     const spec = this.poolSpec(model);
     const quota = this.service.knownQuota(accountId);
     return enabled === true && this.service.knownStatus(accountId) !== "signed-out" &&
-      this.gatingProblem(accountId, hasModel ? quota : null, spec) === null &&
+      this.gatingProblem(accountId, quota, spec) === null &&
       (!hasModel || this.models?.supportsModel(accountId, model) !== false);
   }
 
@@ -1055,7 +1094,13 @@ export class FallbackController {
     strategy: FallbackStrategy = this.service.fallbackSettings().strategy,
   ): string | null {
     const hasModel = Boolean(model && model.trim());
-    const candidates: Array<{ id: string; orderIndex: number; score: number; soonestReset: number }> = [];
+    const candidates: Array<{
+      id: string;
+      orderIndex: number;
+      score: number;
+      soonestReset: number;
+      partiallyExhausted: boolean;
+    }> = [];
     for (let index = 0; index < accounts.length; index += 1) {
       const account = accounts[index]!;
       if (
@@ -1069,20 +1114,38 @@ export class FallbackController {
         continue;
       }
       const spec = this.poolSpec(model);
-      if (this.gatingProblem(account.id, hasModel ? account.quota : null, spec) !== null) continue;
+      if (this.gatingProblem(account.id, account.quota, spec) !== null) continue;
       if (hasModel && this.models?.supportsModel(account.id, model) === false) continue;
       candidates.push({
         id: account.id,
         orderIndex: index,
         score: this.scoreForSpec(account.id, account.quota, spec),
         soonestReset: this.soonestResetForSpec(account.id, account.quota, spec),
+        partiallyExhausted: !hasModel && observedPoolsExhausted(account.quota).anyExhausted,
       });
     }
     if (!candidates.length) return null;
     if (strategy === "quota") {
-      candidates.sort((a, b) => b.score - a.score || a.orderIndex - b.orderIndex);
+      candidates.sort(
+        (a, b) =>
+          Number(a.partiallyExhausted) - Number(b.partiallyExhausted) ||
+          b.score - a.score ||
+          a.orderIndex - b.orderIndex,
+      );
     } else if (strategy === "reset") {
-      candidates.sort((a, b) => a.soonestReset - b.soonestReset || b.score - a.score || a.orderIndex - b.orderIndex);
+      candidates.sort(
+        (a, b) =>
+          Number(a.partiallyExhausted) - Number(b.partiallyExhausted) ||
+          a.soonestReset - b.soonestReset ||
+          b.score - a.score ||
+          a.orderIndex - b.orderIndex,
+      );
+    } else {
+      candidates.sort(
+        (a, b) =>
+          Number(a.partiallyExhausted) - Number(b.partiallyExhausted) ||
+          a.orderIndex - b.orderIndex,
+      );
     }
     return candidates[0]!.id;
   }
@@ -1102,14 +1165,20 @@ export class FallbackController {
     const orderedById = new Map(ordered.map((account) => [account.id, account]));
     const spec = this.poolSpec(model);
     const candidates: RoutingCandidate[] = [];
-    const eligible: Array<{ id: string; orderIndex: number; score: number; soonestReset: number }> = [];
+    const eligible: Array<{
+      id: string;
+      orderIndex: number;
+      score: number;
+      soonestReset: number;
+      partiallyExhausted: boolean;
+    }> = [];
 
     for (let index = 0; index < ordered.length; index += 1) {
       const account = ordered[index]!;
       const known = this.service.knownQuota(account.id);
       const rawScore = this.scoreForSpec(account.id, known, spec);
       const score = rawScore >= 0 ? rawScore : null;
-      const gate = this.gatingProblem(account.id, hasModel ? known : null, spec);
+      const gate = this.gatingProblem(account.id, known, spec);
       let reason: RoutingExclusionReason = "eligible";
       if (!account.usable || this.service.isRemoving?.(account.id)) reason = "unusable";
       else if (account.status === "signed-out") reason = "signed-out";
@@ -1132,6 +1201,7 @@ export class FallbackController {
           orderIndex: index,
           score: rawScore,
           soonestReset: this.soonestResetForSpec(account.id, known, spec),
+          partiallyExhausted: !hasModel && observedPoolsExhausted(known).anyExhausted,
         });
       }
     }
@@ -1164,9 +1234,26 @@ export class FallbackController {
     }
     if (!chosenId && eligible.length > 0) {
       if (strategy === "quota") {
-        eligible.sort((a, b) => b.score - a.score || a.orderIndex - b.orderIndex);
+        eligible.sort(
+          (a, b) =>
+            Number(a.partiallyExhausted) - Number(b.partiallyExhausted) ||
+            b.score - a.score ||
+            a.orderIndex - b.orderIndex,
+        );
       } else if (strategy === "reset") {
-        eligible.sort((a, b) => a.soonestReset - b.soonestReset || b.score - a.score || a.orderIndex - b.orderIndex);
+        eligible.sort(
+          (a, b) =>
+            Number(a.partiallyExhausted) - Number(b.partiallyExhausted) ||
+            a.soonestReset - b.soonestReset ||
+            b.score - a.score ||
+            a.orderIndex - b.orderIndex,
+        );
+      } else {
+        eligible.sort(
+          (a, b) =>
+            Number(a.partiallyExhausted) - Number(b.partiallyExhausted) ||
+            a.orderIndex - b.orderIndex,
+        );
       }
       chosenId = eligible[0]!.id;
     }
@@ -1338,7 +1425,7 @@ export class FallbackController {
         return null;
       }
       const known = this.service.knownQuota(account.id);
-      const gate = this.gatingProblem(account.id, hasModel ? known : null, spec);
+      const gate = this.gatingProblem(account.id, known, spec);
       if (gate?.kind === "cooldown") {
         reasons.set(account.id, "cooldown");
         return null;
@@ -1375,6 +1462,7 @@ export class FallbackController {
         orderIndex,
         score,
         soonestReset: this.soonestResetForSpec(account.id, known, spec),
+        partiallyExhausted: !hasModel && observedPoolsExhausted(known).anyExhausted,
       };
     };
 
@@ -1419,10 +1507,21 @@ export class FallbackController {
       return true;
     };
 
-    // Priority order can short-circuit as soon as the first eligible candidate checks out.
+    // Priority order can short-circuit as soon as the first eligible non-partially-exhausted candidate checks out.
     if (strategy === "order") {
+      let fallbackPartial: { id: string; accounts: readonly AccountSummary[] } | null = null;
       for (let index = 0; index < eligibleBeforeProbe.length; index += 1) {
         const account = eligibleBeforeProbe[index]!;
+        if (account.status === "unknown" && account.id !== SYSTEM_ACCOUNT_ID) {
+          const remaining = deadline - Date.now();
+          if (remaining > 0) {
+            const hasToken = await awaitWithin(this.service.hasSignInFile(account.id), remaining);
+            if (hasToken === false) {
+              reasons.set(account.id, "signed-out");
+              continue;
+            }
+          }
+        }
         const needsProbe =
           (account.status === "unknown" && (account.id !== SYSTEM_ACCOUNT_ID || requireKnownQuota)) ||
           Boolean(this.service.lastProbeTimedOut?.(account.id)) ||
@@ -1448,25 +1547,62 @@ export class FallbackController {
         }
         const picked = evaluate(fresh, index);
         if (picked && (await verifyCandidate(picked.id))) {
+          if (picked.partiallyExhausted) {
+            if (!fallbackPartial) fallbackPartial = { id: picked.id, accounts };
+            continue;
+          }
           return { id: picked.id, timedOut, decision: buildDecision(picked.id, accounts) };
         }
+      }
+      if (fallbackPartial) {
+        return {
+          id: fallbackPartial.id,
+          timedOut,
+          decision: buildDecision(fallbackPartial.id, fallbackPartial.accounts),
+        };
       }
       return { id: null, timedOut, decision: buildDecision(null, lastAccounts) };
     }
 
     // For quota/reset strategies, probe unknown, previously timed-out, or expired-window profiles with bounded concurrency.
-    const toProbe = eligibleBeforeProbe.filter(
+    const rawToProbe = eligibleBeforeProbe.filter(
       (account) =>
         (account.status === "unknown" && (account.id !== SYSTEM_ACCOUNT_ID || requireKnownQuota)) ||
         Boolean(this.service.lastProbeTimedOut?.(account.id)) ||
         hasExpiredReset(this.service.knownQuota(account.id)),
     );
+    const toProbe: AccountSummary[] = [];
+    const skippedUnsigned = new Set<string>();
+    for (const account of rawToProbe) {
+      if (account.status === "unknown" && account.id !== SYSTEM_ACCOUNT_ID) {
+        const remaining = deadline - Date.now();
+        if (remaining > 0) {
+          const hasToken = await awaitWithin(this.service.hasSignInFile(account.id), remaining);
+          if (hasToken === false) {
+            reasons.set(account.id, "signed-out");
+            skippedUnsigned.add(account.id);
+            continue;
+          }
+        }
+      }
+      toProbe.push(account);
+    }
+    const toProbeIds = new Set(toProbe.map((account) => account.id));
+    const hasKnownHealthy = eligibleBeforeProbe.some(
+      (account) =>
+        account.status === "signed-in" &&
+        !toProbeIds.has(account.id) &&
+        !skippedUnsigned.has(account.id) &&
+        this.gatingProblem(account.id, this.service.knownQuota(account.id), spec) === null &&
+        !this.service.lastProbeTimedOut?.(account.id),
+    );
+    const effectiveProbeDeadline = hasKnownHealthy ? Math.min(probeDeadline, Date.now() + 3500) : probeDeadline;
     const timedOutProbes = new Set<string>();
     if (toProbe.length > 0) {
       let cursor = 0;
       const worker = async () => {
         while (cursor < toProbe.length) {
-          const remaining = probeDeadline - Date.now();
+          const remaining = effectiveProbeDeadline - Date.now();
           if (remaining <= 50) {
             timedOut = true;
             while (cursor < toProbe.length) {
@@ -1485,10 +1621,16 @@ export class FallbackController {
 
     const accounts = await freshAccounts();
     const freshById = new Map(accounts.map((entry) => [entry.id, entry]));
-    const candidates: Array<{ id: string; orderIndex: number; score: number; soonestReset: number }> = [];
+    const candidates: Array<{
+      id: string;
+      orderIndex: number;
+      score: number;
+      soonestReset: number;
+      partiallyExhausted: boolean;
+    }> = [];
     for (let index = 0; index < eligibleBeforeProbe.length; index += 1) {
       const fresh = freshById.get(eligibleBeforeProbe[index]!.id);
-      if (!fresh) continue;
+      if (!fresh || skippedUnsigned.has(fresh.id)) continue;
       if (timedOutProbes.has(fresh.id) && (fresh.status === "unknown" || this.service.lastProbeTimedOut?.(fresh.id))) {
         reasons.set(fresh.id, "probe-timeout");
         continue;
@@ -1499,9 +1641,20 @@ export class FallbackController {
 
     if (!candidates.length) return { id: null, timedOut, decision: buildDecision(null, accounts) };
     if (strategy === "quota") {
-      candidates.sort((a, b) => b.score - a.score || a.orderIndex - b.orderIndex);
+      candidates.sort(
+        (a, b) =>
+          Number(a.partiallyExhausted) - Number(b.partiallyExhausted) ||
+          b.score - a.score ||
+          a.orderIndex - b.orderIndex,
+      );
     } else if (strategy === "reset") {
-      candidates.sort((a, b) => a.soonestReset - b.soonestReset || b.score - a.score || a.orderIndex - b.orderIndex);
+      candidates.sort(
+        (a, b) =>
+          Number(a.partiallyExhausted) - Number(b.partiallyExhausted) ||
+          a.soonestReset - b.soonestReset ||
+          b.score - a.score ||
+          a.orderIndex - b.orderIndex,
+      );
     }
     for (const candidate of candidates) {
       if (await verifyCandidate(candidate.id)) {
@@ -1703,7 +1856,7 @@ export class FallbackController {
     const account = state.accounts.find((entry) => entry.id === accountId);
     if (!account || !account.usable || account.status === "signed-out") return "auth";
     const knownQuota = this.service.knownQuota(accountId);
-    const gate = this.gatingProblem(accountId, hasModel ? knownQuota : null, spec);
+    const gate = this.gatingProblem(accountId, knownQuota, spec);
     if (gate) return gate.reason;
     if (account.kind === "profile" && !(await this.service.hasSignInFile(accountId))) return "auth";
     if (hasModel && this.models?.supportsModel(accountId, model) === false) return "error";
