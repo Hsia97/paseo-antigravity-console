@@ -140,6 +140,29 @@ function observedPoolsExhausted(
   return { anyExhausted, allExhausted };
 }
 
+const RESET_LOW_QUOTA_FLOOR = 0.1;
+
+function resetLowQuotaFloor(preemptiveThreshold = 0): number {
+  return Math.max(
+    RESET_LOW_QUOTA_FLOOR,
+    Number.isFinite(preemptiveThreshold) && preemptiveThreshold > 0 ? preemptiveThreshold : 0,
+  );
+}
+
+/** True when any observed quota group has remaining fraction at or below `floor`. */
+function observedPoolsLowQuota(
+  groups: readonly QuotaGroup[] | null | undefined,
+  floor: number,
+  now = Date.now(),
+): boolean {
+  for (const pool of ["gemini", "argon", "third-party"] as const) {
+    if (groupForPool(groups, pool) === null) continue;
+    const score = poolRemainingFraction(groups, pool, now);
+    if (score >= 0 && score <= floor) return true;
+  }
+  return false;
+}
+
 /** Earliest future reset timestamp among active non-empty buckets of `pool`, or Infinity when unknown or exhausted. */
 function poolSoonestReset(
   groups: readonly QuotaGroup[] | null | undefined,
@@ -232,8 +255,10 @@ export function pickBestLocal(
   model: string | null | undefined,
   strategy: FallbackStrategy,
   now = Date.now(),
+  preemptiveThreshold = 0,
 ): AccountSummary | null {
   const hasModel = Boolean(model && model.trim());
+  const lowFloor = resetLowQuotaFloor(preemptiveThreshold);
   const isOrch = hasModel && isOrchestratorModel(model);
   const norm = isOrch ? model!.trim().toLowerCase().replace(/^antigravity\//, "") : "";
   const orchPools: ModelQuotaPool[] = isOrch
@@ -259,6 +284,7 @@ export function pickBestLocal(
     score: number;
     soonestReset: number;
     partiallyExhausted: boolean;
+    lowQuota: boolean;
   }> = [];
   for (let index = 0; index < accounts.length; index += 1) {
     const account = accounts[index]!;
@@ -314,6 +340,7 @@ export function pickBestLocal(
       score,
       soonestReset,
       partiallyExhausted,
+      lowQuota: !hasModel ? observedPoolsLowQuota(account.quota, lowFloor, now) : score >= 0 && score <= lowFloor,
     });
   }
   if (!candidates.length) return null;
@@ -325,13 +352,18 @@ export function pickBestLocal(
         a.orderIndex - b.orderIndex,
     );
   } else if (strategy === "reset") {
-    candidates.sort(
-      (a, b) =>
-        Number(a.partiallyExhausted) - Number(b.partiallyExhausted) ||
-        a.soonestReset - b.soonestReset ||
-        b.score - a.score ||
-        a.orderIndex - b.orderIndex,
-    );
+    candidates.sort((a, b) => {
+      if (a.partiallyExhausted !== b.partiallyExhausted) {
+        return Number(a.partiallyExhausted) - Number(b.partiallyExhausted);
+      }
+      if (a.lowQuota !== b.lowQuota) {
+        return Number(a.lowQuota) - Number(b.lowQuota);
+      }
+      if (a.lowQuota) {
+        return b.score - a.score || a.soonestReset - b.soonestReset || a.orderIndex - b.orderIndex;
+      }
+      return a.soonestReset - b.soonestReset || b.score - a.score || a.orderIndex - b.orderIndex;
+    });
   } else {
     candidates.sort(
       (a, b) =>

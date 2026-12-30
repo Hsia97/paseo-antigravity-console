@@ -245,3 +245,126 @@ test("server/fallback: reset strategy skips unknown unsigned-in profile without 
   controller.dispose();
   await pending.dispose();
 });
+
+test("server/fallback & client/quota: reset strategy demotes near-empty (<=10%) 5h accounts below healthy accounts and re-probes stale low-quota cache", async () => {
+  const now = Date.now();
+  const h = (hours: number) => new Date(now + hours * 3_600_000).toISOString();
+  const mkQuota = (fiveH: number, fiveHResetH: number, weekly: number, weeklyResetH: number): QuotaGroup[] => [
+    {
+      name: "Gemini Models",
+      buckets: [
+        { id: "gemini-5h", name: "5h", window: "5h", remainingFraction: fiveH, resetTime: h(fiveHResetH), disabled: false },
+        { id: "gemini-weekly", name: "Weekly", window: "weekly", remainingFraction: weekly, resetTime: h(weeklyResetH), disabled: false },
+      ],
+    },
+    {
+      name: "Claude and GPT models",
+      buckets: [
+        { id: "3p-5h", name: "5h", window: "5h", remainingFraction: 1, resetTime: null, disabled: false },
+        { id: "3p-weekly", name: "Weekly", window: "weekly", remainingFraction: 1, resetTime: null, disabled: false },
+      ],
+    },
+  ];
+
+  let preemptiveThreshold = 0;
+  let currentAccounts: AccountSummary[] = [
+    makeAccount("a00000001", "yuzifei7", "a@example.com", mkQuota(0.03, 2, 0.42, 48)),
+    makeAccount("a00000002", "8232", "b@example.com", mkQuota(0.78, 3.5, 0.89, 168)),
+    makeAccount("a00000003", "hy04", "c@example.com", mkQuota(1.0, 5, 1.0, 168)),
+  ];
+  const probed: string[] = [];
+  let onRefresh: ((id: string) => void) | null = null;
+
+  const mockService = {
+    init: async () => undefined,
+    store: {
+      get: (id: string) => {
+        const found = currentAccounts.find((a) => a.id === id);
+        return found ? { ...found, unsafeDetail: null, fallbackEnabled: true } : undefined;
+      },
+      readonlyData: () => ({ systemFallbackEnabled: true, order: currentAccounts.map((a) => a.id) }),
+    },
+    setCooldownProvider() {},
+    setDefaultResolver() {},
+    notifyChange() {},
+    currentRevision: () => 1,
+    workspaceDefaultFor: () => null,
+    fallbackSettings: () => ({ enabled: true, retries: 1, strategy: "reset" as const, preemptiveThreshold }),
+    labelOf: (id: string) => currentAccounts.find((a) => a.id === id)?.label ?? id,
+    knownStatus: (id: string) => currentAccounts.find((a) => a.id === id)?.status ?? "unknown",
+    knownQuota: (id: string) => currentAccounts.find((a) => a.id === id)?.quota ?? null,
+    normalizedEmailOf: (id: string) => currentAccounts.find((a) => a.id === id)?.email ?? null,
+    cachedAccountsSnapshot: () => currentAccounts,
+    state: async () => ({
+      accounts: currentAccounts,
+      defaultAccountId: "auto" as const,
+      fallback: { enabled: true, retries: 1, strategy: "reset" as const, preemptiveThreshold },
+      revision: 1,
+    }),
+    assertAccountOpenable() {},
+    isRemoving: () => false,
+    isUnsafe: () => false,
+    lastProbeTimedOut: () => false,
+    hasSignInFile: async () => true,
+    refreshOne: async (id: string) => {
+      probed.push(id);
+      onRefresh?.(id);
+    },
+  };
+
+  const pending = new PendingSwitches(() => false);
+  const controller = new FallbackController(mockService as never, pending, {
+    supportsModel: () => true,
+  });
+
+  // 1) Near-empty A (5h=3%, resets earliest) must be demoted below healthy B (5h=78%) across all models and entry points.
+  for (const model of ["gemini-4-neon", "gemini-pro-orchestrator-neon", null] as const) {
+    assert.equal(controller.pickBestSync(currentAccounts, model, "reset"), "a00000002");
+    assert.equal(pickBestLocal(currentAccounts, model, "reset", now, preemptiveThreshold)?.id, "a00000002");
+    assert.equal((await controller.previewRouting(model)).chosenId, "a00000002");
+    assert.equal(await controller.pickHealthyBest(model), "a00000002");
+  }
+
+  // 2) Custom preemptiveThreshold=0.20 demotes an account at 18% below a healthy 78% account.
+  preemptiveThreshold = 0.2;
+  currentAccounts = [
+    makeAccount("a00000001", "yuzifei7", "a@example.com", mkQuota(0.18, 2, 0.42, 48)),
+    makeAccount("a00000002", "8232", "b@example.com", mkQuota(0.78, 3.5, 0.89, 168)),
+  ];
+  assert.equal(controller.pickBestSync(currentAccounts, "gemini-4-neon", "reset"), "a00000002");
+  assert.equal(pickBestLocal(currentAccounts, "gemini-4-neon", "reset", now, preemptiveThreshold)?.id, "a00000002");
+  assert.equal((await controller.previewRouting("gemini-4-neon")).chosenId, "a00000002");
+
+  // 3) When ALL accounts are <= 10%, reset falls back cleanly to the highest-remaining (8%), not null or 2%.
+  preemptiveThreshold = 0;
+  currentAccounts = [
+    makeAccount("a00000001", "a", "a@example.com", mkQuota(0.02, 1, 0.4, 48)),
+    makeAccount("a00000002", "b", "b@example.com", mkQuota(0.08, 3, 0.8, 168)),
+    makeAccount("a00000003", "c", "c@example.com", mkQuota(0.05, 2, 0.6, 96)),
+  ];
+  assert.equal(controller.pickBestSync(currentAccounts, "gemini-4-neon", "reset"), "a00000002");
+  assert.equal(pickBestLocal(currentAccounts, "gemini-4-neon", "reset", now, 0)?.id, "a00000002");
+  assert.equal((await controller.previewRouting("gemini-4-neon")).chosenId, "a00000002");
+  assert.equal(await controller.pickHealthyBest("gemini-4-neon"), "a00000002");
+
+  // 4) Stale low-quota cache (5h=18%, checkedAt 5m ago) triggers re-probe; once updated to 0%, picks B (78%).
+  probed.length = 0;
+  const staleCheckedAt = new Date(now - 5 * 60_000).toISOString();
+  currentAccounts = [
+    { ...makeAccount("a00000001", "yuzifei7", "a@example.com", mkQuota(0.18, 2, 0.42, 48)), checkedAt: staleCheckedAt },
+    makeAccount("a00000002", "8232", "b@example.com", mkQuota(0.78, 3.5, 0.89, 168)),
+  ];
+  onRefresh = (id: string) => {
+    if (id === "a00000001") {
+      currentAccounts = [
+        { ...currentAccounts[0]!, quota: mkQuota(0, 2, 0.42, 48), checkedAt: new Date(now).toISOString() },
+        currentAccounts[1]!,
+      ];
+    }
+  };
+  assert.equal(await controller.pickHealthyBest("gemini-4-neon"), "a00000002");
+  assert.deepEqual(probed, ["a00000001"]);
+
+  controller.dispose();
+  await pending.dispose();
+});

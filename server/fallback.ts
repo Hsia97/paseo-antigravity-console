@@ -200,6 +200,32 @@ function poolRemainingScore(
   return Math.min(...fractions);
 }
 
+const RESET_LOW_QUOTA_FLOOR = 0.1;
+const STALE_LOW_QUOTA_MS = 2 * 60_000;
+const STALE_LOW_QUOTA_THRESHOLD = 0.25;
+
+function resetLowQuotaFloor(preemptiveThreshold = 0): number {
+  return Math.max(
+    RESET_LOW_QUOTA_FLOOR,
+    Number.isFinite(preemptiveThreshold) && preemptiveThreshold > 0 ? preemptiveThreshold : 0,
+  );
+}
+
+/** True when any observed quota group has remaining fraction at or below `floor`. */
+function observedPoolsLowQuota(
+  groups: readonly QuotaGroup[] | null | undefined,
+  floor: number,
+  now = Date.now(),
+): boolean {
+  if (!groups) return false;
+  for (const pool of ["gemini", "argon", "third-party"] as const) {
+    if (groupForPool(groups, pool) === null) continue;
+    const score = poolRemainingScore(groups, pool, now);
+    if (score >= 0 && score <= floor) return true;
+  }
+  return false;
+}
+
 /** Earliest future reset timestamp among active non-empty buckets of `pool`, or Infinity when unknown or exhausted. */
 function poolSoonestReset(
   groups: readonly QuotaGroup[] | null,
@@ -1094,12 +1120,14 @@ export class FallbackController {
     strategy: FallbackStrategy = this.service.fallbackSettings().strategy,
   ): string | null {
     const hasModel = Boolean(model && model.trim());
+    const lowFloor = resetLowQuotaFloor(this.service.fallbackSettings().preemptiveThreshold);
     const candidates: Array<{
       id: string;
       orderIndex: number;
       score: number;
       soonestReset: number;
       partiallyExhausted: boolean;
+      lowQuota: boolean;
     }> = [];
     for (let index = 0; index < accounts.length; index += 1) {
       const account = accounts[index]!;
@@ -1116,12 +1144,14 @@ export class FallbackController {
       const spec = this.poolSpec(model);
       if (this.gatingProblem(account.id, account.quota, spec) !== null) continue;
       if (hasModel && this.models?.supportsModel(account.id, model) === false) continue;
+      const score = this.scoreForSpec(account.id, account.quota, spec);
       candidates.push({
         id: account.id,
         orderIndex: index,
-        score: this.scoreForSpec(account.id, account.quota, spec),
+        score,
         soonestReset: this.soonestResetForSpec(account.id, account.quota, spec),
         partiallyExhausted: !hasModel && observedPoolsExhausted(account.quota).anyExhausted,
+        lowQuota: !hasModel ? observedPoolsLowQuota(account.quota, lowFloor) : score >= 0 && score <= lowFloor,
       });
     }
     if (!candidates.length) return null;
@@ -1133,13 +1163,18 @@ export class FallbackController {
           a.orderIndex - b.orderIndex,
       );
     } else if (strategy === "reset") {
-      candidates.sort(
-        (a, b) =>
-          Number(a.partiallyExhausted) - Number(b.partiallyExhausted) ||
-          a.soonestReset - b.soonestReset ||
-          b.score - a.score ||
-          a.orderIndex - b.orderIndex,
-      );
+      candidates.sort((a, b) => {
+        if (a.partiallyExhausted !== b.partiallyExhausted) {
+          return Number(a.partiallyExhausted) - Number(b.partiallyExhausted);
+        }
+        if (a.lowQuota !== b.lowQuota) {
+          return Number(a.lowQuota) - Number(b.lowQuota);
+        }
+        if (a.lowQuota) {
+          return b.score - a.score || a.soonestReset - b.soonestReset || a.orderIndex - b.orderIndex;
+        }
+        return a.soonestReset - b.soonestReset || b.score - a.score || a.orderIndex - b.orderIndex;
+      });
     } else {
       candidates.sort(
         (a, b) =>
@@ -1158,6 +1193,7 @@ export class FallbackController {
     await this.service.init();
     const state = await this.service.state();
     const strategy = state.fallback.strategy;
+    const lowFloor = resetLowQuotaFloor(state.fallback.preemptiveThreshold);
     const hasModel = Boolean(model && model.trim());
     const wsDefault = this.service.workspaceDefaultFor(workspaceId);
     const effectiveDefault = wsDefault ?? state.defaultAccountId;
@@ -1171,6 +1207,7 @@ export class FallbackController {
       score: number;
       soonestReset: number;
       partiallyExhausted: boolean;
+      lowQuota: boolean;
     }> = [];
 
     for (let index = 0; index < ordered.length; index += 1) {
@@ -1202,6 +1239,7 @@ export class FallbackController {
           score: rawScore,
           soonestReset: this.soonestResetForSpec(account.id, known, spec),
           partiallyExhausted: !hasModel && observedPoolsExhausted(known).anyExhausted,
+          lowQuota: !hasModel ? observedPoolsLowQuota(known, lowFloor) : rawScore >= 0 && rawScore <= lowFloor,
         });
       }
     }
@@ -1241,13 +1279,18 @@ export class FallbackController {
             a.orderIndex - b.orderIndex,
         );
       } else if (strategy === "reset") {
-        eligible.sort(
-          (a, b) =>
-            Number(a.partiallyExhausted) - Number(b.partiallyExhausted) ||
-            a.soonestReset - b.soonestReset ||
-            b.score - a.score ||
-            a.orderIndex - b.orderIndex,
-        );
+        eligible.sort((a, b) => {
+          if (a.partiallyExhausted !== b.partiallyExhausted) {
+            return Number(a.partiallyExhausted) - Number(b.partiallyExhausted);
+          }
+          if (a.lowQuota !== b.lowQuota) {
+            return Number(a.lowQuota) - Number(b.lowQuota);
+          }
+          if (a.lowQuota) {
+            return b.score - a.score || a.soonestReset - b.soonestReset || a.orderIndex - b.orderIndex;
+          }
+          return a.soonestReset - b.soonestReset || b.score - a.score || a.orderIndex - b.orderIndex;
+        });
       } else {
         eligible.sort(
           (a, b) =>
@@ -1457,12 +1500,14 @@ export class FallbackController {
         return null;
       }
       reasons.set(account.id, "eligible");
+      const lowFloor = resetLowQuotaFloor(this.service.fallbackSettings().preemptiveThreshold);
       return {
         id: account.id,
         orderIndex,
         score,
         soonestReset: this.soonestResetForSpec(account.id, known, spec),
         partiallyExhausted: !hasModel && observedPoolsExhausted(known).anyExhausted,
+        lowQuota: !hasModel ? observedPoolsLowQuota(known, lowFloor) : score >= 0 && score <= lowFloor,
       };
     };
 
@@ -1564,12 +1609,25 @@ export class FallbackController {
       return { id: null, timedOut, decision: buildDecision(null, lastAccounts) };
     }
 
-    // For quota/reset strategies, probe unknown, previously timed-out, or expired-window profiles with bounded concurrency.
+    // For quota/reset strategies, probe unknown, previously timed-out, expired-window, or stale low-quota profiles with bounded concurrency.
+    const lowFloor = resetLowQuotaFloor(this.service.fallbackSettings().preemptiveThreshold);
+    const isStaleLowQuota = (account: AccountSummary): boolean => {
+      if (account.status !== "signed-in" || !account.checkedAt) return false;
+      const checkedMs = Date.parse(account.checkedAt);
+      if (!Number.isFinite(checkedMs) || Date.now() - checkedMs < STALE_LOW_QUOTA_MS) return false;
+      const known = this.service.knownQuota(account.id);
+      if (!known) return false;
+      const probeThreshold = Math.max(lowFloor, STALE_LOW_QUOTA_THRESHOLD);
+      if (!hasModel) return observedPoolsLowQuota(known, probeThreshold);
+      const s = this.scoreForSpec(account.id, known, spec);
+      return s >= 0 && s <= probeThreshold;
+    };
     const rawToProbe = eligibleBeforeProbe.filter(
       (account) =>
         (account.status === "unknown" && (account.id !== SYSTEM_ACCOUNT_ID || requireKnownQuota)) ||
         Boolean(this.service.lastProbeTimedOut?.(account.id)) ||
-        hasExpiredReset(this.service.knownQuota(account.id)),
+        hasExpiredReset(this.service.knownQuota(account.id)) ||
+        isStaleLowQuota(account),
     );
     const toProbe: AccountSummary[] = [];
     const skippedUnsigned = new Set<string>();
@@ -1627,6 +1685,7 @@ export class FallbackController {
       score: number;
       soonestReset: number;
       partiallyExhausted: boolean;
+      lowQuota: boolean;
     }> = [];
     for (let index = 0; index < eligibleBeforeProbe.length; index += 1) {
       const fresh = freshById.get(eligibleBeforeProbe[index]!.id);
@@ -1648,13 +1707,18 @@ export class FallbackController {
           a.orderIndex - b.orderIndex,
       );
     } else if (strategy === "reset") {
-      candidates.sort(
-        (a, b) =>
-          Number(a.partiallyExhausted) - Number(b.partiallyExhausted) ||
-          a.soonestReset - b.soonestReset ||
-          b.score - a.score ||
-          a.orderIndex - b.orderIndex,
-      );
+      candidates.sort((a, b) => {
+        if (a.partiallyExhausted !== b.partiallyExhausted) {
+          return Number(a.partiallyExhausted) - Number(b.partiallyExhausted);
+        }
+        if (a.lowQuota !== b.lowQuota) {
+          return Number(a.lowQuota) - Number(b.lowQuota);
+        }
+        if (a.lowQuota) {
+          return b.score - a.score || a.soonestReset - b.soonestReset || a.orderIndex - b.orderIndex;
+        }
+        return a.soonestReset - b.soonestReset || b.score - a.score || a.orderIndex - b.orderIndex;
+      });
     }
     for (const candidate of candidates) {
       if (await verifyCandidate(candidate.id)) {
